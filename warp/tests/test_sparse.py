@@ -471,6 +471,44 @@ def test_bsr_from_triplets_packed_key_boundaries(test, device):
         np.testing.assert_array_equal(matrix.offsets.numpy(), np.zeros(nrow + 1, dtype=np.int32))
 
 
+def test_bsr_from_triplets_out_of_range_count(test, device):
+    """Clamp out-of-range runtime triplet counts to [0, upper_bound] without OOB access."""
+    rows = wp.array([0, 1], dtype=wp.int32, device=device)
+    cols = wp.array([0, 1], dtype=wp.int32, device=device)
+    values = wp.array([1.0, 2.0], dtype=wp.float32, device=device)
+
+    for bad_count, expected_nnz in ((100000, 2), (-1, 0)):
+        with test.subTest(bad_count=bad_count, with_values=True):
+            matrix = bsr_zeros(2, 2, wp.float32, device=device)
+            bsr_set_from_triplets(
+                matrix, rows, cols, values, count=wp.array([bad_count], dtype=wp.int32, device=device)
+            )
+            test.assertEqual(matrix.nnz_sync(), expected_nnz)
+            expected = np.diag([1.0, 2.0]) if expected_nnz else np.zeros((2, 2))
+            np.testing.assert_allclose(_bsr_to_dense(matrix), expected)
+
+        with test.subTest(bad_count=bad_count, with_values=False):
+            matrix = bsr_zeros(2, 2, wp.float32, device=device)
+            bsr_set_from_triplets(
+                matrix, rows, cols, values=None, count=wp.array([bad_count], dtype=wp.int32, device=device)
+            )
+            test.assertEqual(matrix.nnz_sync(), expected_nnz)
+
+    # Masked topology must preserve existing offsets when clamped count is zero.
+    masked = bsr_zeros(2, 2, wp.float32, device=device)
+    bsr_set_from_triplets(masked, rows, cols, values=None)
+    orig_offsets = masked.offsets.numpy().copy()
+    bsr_set_from_triplets(
+        masked,
+        rows,
+        cols,
+        values=values,
+        count=wp.array([-5], dtype=wp.int32, device=device),
+        topology="masked",
+    )
+    np.testing.assert_array_equal(masked.offsets.numpy(), orig_offsets)
+
+
 def test_bsr_stale_compact_tail(test, device):
     """Verify stale compact tails and their exclusion from BSR copies."""
     rows = wp.array([0, 0, 1, 1], dtype=int, device=device)
@@ -2860,6 +2898,12 @@ add_function_test(
     TestSparse,
     "test_bsr_from_triplets_packed_key_boundaries",
     test_bsr_from_triplets_packed_key_boundaries,
+    devices=devices,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_from_triplets_out_of_range_count",
+    test_bsr_from_triplets_out_of_range_count,
     devices=devices,
 )
 add_function_test(TestSparse, "test_bsr_stale_compact_tail", test_bsr_stale_compact_tail, devices=devices)

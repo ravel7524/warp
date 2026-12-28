@@ -6,6 +6,7 @@
 #include "apic.h"
 #include "apic_internal.h"
 #include "apic_types.h"
+#include "error.h"
 #include "sparse_util.h"
 
 #include <algorithm>
@@ -284,18 +285,44 @@ WP_API void wp_bsr_matrix_from_triplets_host(
         ))
         return;
 
+    const int nnz_upper_bound = std::max(nnz, 0);
     if (tpl_nnz != nullptr) {
         nnz = *tpl_nnz;
     }
-
-    // allocate temporary buffers if not provided
-    bool return_summed_blocks = tpl_block_offsets != nullptr && tpl_block_indices != nullptr;
-    if (!return_summed_blocks) {
-        tpl_block_offsets = static_cast<int*>(wp_alloc_host(size_t(nnz) * sizeof(int), "(native:sparse)"));
-        tpl_block_indices = static_cast<int*>(wp_alloc_host(size_t(nnz) * sizeof(int), "(native:sparse)"));
+    if (nnz < 0) {
+        nnz = 0;
+    } else if (nnz > nnz_upper_bound) {
+        nnz = nnz_upper_bound;
     }
 
-    std::iota(tpl_block_indices, tpl_block_indices + nnz, 0);
+    if (row_count < 0 || col_count < 0 || bsr_offsets == nullptr) {
+        return;
+    }
+
+    if (nnz == 0 || row_count == 0 || col_count == 0 || tpl_rows == nullptr || tpl_columns == nullptr
+        || bsr_columns == nullptr) {
+        if (!masked_topology) {
+            std::fill_n(bsr_offsets, size_t(row_count) + 1, 0);
+        }
+        return;
+    }
+
+    // allocate temporary buffers if not provided
+    const bool return_summed_blocks = tpl_block_offsets != nullptr && tpl_block_indices != nullptr;
+    int* scratch_offsets = tpl_block_offsets;
+    int* scratch_indices = tpl_block_indices;
+    if (!return_summed_blocks) {
+        scratch_offsets = static_cast<int*>(wp_alloc_host(size_t(nnz) * sizeof(int), "(native:sparse)"));
+        scratch_indices = static_cast<int*>(wp_alloc_host(size_t(nnz) * sizeof(int), "(native:sparse)"));
+        if (scratch_offsets == nullptr || scratch_indices == nullptr) {
+            wp_free_host(scratch_offsets);
+            wp_free_host(scratch_indices);
+            wp::set_error_string("Warp sparse error: Failed to allocate temporary triplet buffers");
+            return;
+        }
+    }
+
+    std::iota(scratch_indices, scratch_indices + nnz, 0);
 
     // remove invalid indices / indices not in mask
     auto discard_invalid_block = [&](int i) -> bool {
@@ -315,55 +342,50 @@ WP_API void wp_bsr_matrix_from_triplets_host(
         return block == end || *block != col;
     };
 
-    int* valid_indices_end = std::remove_if(tpl_block_indices, tpl_block_indices + nnz, discard_invalid_block);
+    int* valid_indices_end = std::remove_if(scratch_indices, scratch_indices + nnz, discard_invalid_block);
 
     // remove zero blocks
     if (tpl_values != nullptr && scalar_zero_mask != 0) {
         switch (scalar_size_in_bytes) {
         case sizeof(uint8_t):
-            valid_indices_end = std::remove_if(
-                tpl_block_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](uint32_t i) {
-                    return bsr_block_is_zero<uint8_t>(i, block_size, tpl_values, scalar_zero_mask);
-                }
-            );
+            valid_indices_end
+                = std::remove_if(scratch_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](int i) {
+                      return bsr_block_is_zero<uint8_t>(i, block_size, tpl_values, scalar_zero_mask);
+                  });
             break;
         case sizeof(uint16_t):
-            valid_indices_end = std::remove_if(
-                tpl_block_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](uint32_t i) {
-                    return bsr_block_is_zero<uint16_t>(i, block_size, tpl_values, scalar_zero_mask);
-                }
-            );
+            valid_indices_end
+                = std::remove_if(scratch_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](int i) {
+                      return bsr_block_is_zero<uint16_t>(i, block_size, tpl_values, scalar_zero_mask);
+                  });
             break;
         case sizeof(uint32_t):
-            valid_indices_end = std::remove_if(
-                tpl_block_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](uint32_t i) {
-                    return bsr_block_is_zero<uint32_t>(i, block_size, tpl_values, scalar_zero_mask);
-                }
-            );
+            valid_indices_end
+                = std::remove_if(scratch_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](int i) {
+                      return bsr_block_is_zero<uint32_t>(i, block_size, tpl_values, scalar_zero_mask);
+                  });
             break;
         case sizeof(uint64_t):
-            valid_indices_end = std::remove_if(
-                tpl_block_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](uint32_t i) {
-                    return bsr_block_is_zero<uint64_t>(i, block_size, tpl_values, scalar_zero_mask);
-                }
-            );
+            valid_indices_end
+                = std::remove_if(scratch_indices, valid_indices_end, [block_size, tpl_values, scalar_zero_mask](int i) {
+                      return bsr_block_is_zero<uint64_t>(i, block_size, tpl_values, scalar_zero_mask);
+                  });
             break;
         }
     }
 
     // sort block indices according to lexico order
-    std::sort(tpl_block_indices, valid_indices_end, [tpl_rows, tpl_columns](int i, int j) -> bool {
+    std::sort(scratch_indices, valid_indices_end, [tpl_rows, tpl_columns](int i, int j) -> bool {
         return tpl_rows[i] < tpl_rows[j] || (tpl_rows[i] == tpl_rows[j] && tpl_columns[i] < tpl_columns[j]);
     });
 
     // accumulate blocks at same locations, count blocks per row
-    std::fill_n(bsr_offsets, row_count + 1, 0);
+    std::fill_n(bsr_offsets, size_t(row_count) + 1, 0);
 
     int current_row = -1;
     int current_col = -1;
-    int current_block_idx = -1;
 
-    for (int *block = tpl_block_indices, *block_offset = tpl_block_offsets; block != valid_indices_end; ++block) {
+    for (int *block = scratch_indices, *block_offset = scratch_offsets; block != valid_indices_end; ++block) {
         int32_t idx = *block;
         int row = tpl_rows[idx];
         int col = tpl_columns[idx];
@@ -388,12 +410,12 @@ WP_API void wp_bsr_matrix_from_triplets_host(
     }
 
     // build postfix sum of row counts
-    std::partial_sum(bsr_offsets, bsr_offsets + row_count + 1, bsr_offsets);
+    std::partial_sum(bsr_offsets, bsr_offsets + size_t(row_count) + 1, bsr_offsets);
 
     if (!return_summed_blocks) {
         // free our temporary buffers
-        wp_free_host(tpl_block_offsets);
-        wp_free_host(tpl_block_indices);
+        wp_free_host(scratch_offsets);
+        wp_free_host(scratch_indices);
     }
 }
 
