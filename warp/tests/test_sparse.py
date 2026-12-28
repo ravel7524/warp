@@ -1088,6 +1088,30 @@ def test_bsr_transpose_padded_column_bounds(test, device):
                     test.assertEqual(dest.nnz_sync(), nrow)
 
 
+def test_bsr_transpose_out_of_range_entries(test, device):
+    """Skip source blocks with out-of-range columns or beyond their row's capacity."""
+    with wp.ScopedDevice(device):
+        src = bsr_zeros(2, 3, wp.float32)
+        src.notify_nnz_changed(nnz=3)
+        wp.copy(src.offsets, wp.array([0, 2, 3], dtype=wp.int32))
+        wp.copy(src.columns, wp.array([-1, 2, 5], dtype=wp.int32))
+        wp.copy(src.values, wp.array([10.0, 20.0, 30.0], dtype=wp.float32))
+        dest = bsr_zeros(3, 2, wp.float32)
+        bsr_set_transpose(dest, src)
+        test.assertEqual(dest.nnz_sync(), 1)
+        np.testing.assert_allclose(_bsr_to_dense(dest), [[0.0, 0.0], [0.0, 0.0], [20.0, 0.0]])
+
+        rows = wp.array([0, 0, 1, 1, 2, 2], dtype=wp.int32)
+        cols = wp.array([0, 1, 0, 1, 0, 1], dtype=wp.int32)
+        src = bsr_from_triplets(3, 2, rows, cols, wp.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=wp.float32))
+        src.nnz_sync()
+        src.row_counts = wp.array([6, 4, 2], dtype=wp.int32)
+        dest = bsr_zeros(2, 3, wp.float32)
+        bsr_set_transpose(dest, src)
+        test.assertEqual(dest.nnz_sync(), 6)
+        np.testing.assert_allclose(_bsr_to_dense(dest), [[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]])
+
+
 def make_test_bsr_axpy(block_shape, scalar_type):
     def test_bsr_axpy(test, device):
         rng = np.random.default_rng(123)
@@ -2875,6 +2899,12 @@ add_function_test(TestSparse, "test_bsr_compress_structure_only", test_bsr_compr
 add_function_test(TestSparse, "test_csr_transpose", make_test_bsr_transpose((1, 1), wp.float32), devices=devices)
 add_function_test(
     TestSparse, "test_bsr_transpose_padded_column_bounds", test_bsr_transpose_padded_column_bounds, devices=devices
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_transpose_out_of_range_entries",
+    test_bsr_transpose_out_of_range_entries,
+    devices=[d for d in devices if d.is_cpu],
 )
 add_function_test(TestSparse, "test_bsr_transpose_1_3", make_test_bsr_transpose((1, 3), wp.float32), devices=devices)
 add_function_test(TestSparse, "test_bsr_transpose_3_3", make_test_bsr_transpose((3, 3), wp.float64), devices=devices)

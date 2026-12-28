@@ -96,6 +96,16 @@ void bsr_compress_inplace_host_impl(
     }
 }
 
+bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes)
+{
+    if (a_bytes == 0 || b_bytes == 0 || a == nullptr || b == nullptr) {
+        return false;
+    }
+    const auto a_beg = reinterpret_cast<std::uintptr_t>(a);
+    const auto b_beg = reinterpret_cast<std::uintptr_t>(b);
+    return (a_beg <= b_beg) ? (b_beg - a_beg < a_bytes) : (a_beg - b_beg < b_bytes);
+}
+
 // Record a host BSR-from-triplets topology build into the active APIC byte
 // stream; returns true if recorded (and therefore should NOT execute now).
 // Mirrors the sort / runlength-encode try-record helpers: under CPU graph
@@ -421,86 +431,196 @@ WP_API void wp_bsr_transpose_host(
         ))
         return;
 
-    const int capacity = std::min(nnz, bsr_offsets[row_count]);
-    const bool padded = transposed_bsr_row_counts != nullptr;
-
-    std::vector<int> bsr_rows(capacity);
-
-    // Fill row indices from active row ranges only.
-    int active_nnz = 0;
-    for (int row = 0; row < row_count; ++row) {
-        const int row_end = std::min(bsr_active_row_end(bsr_offsets, bsr_row_counts, row), bsr_offsets[row + 1]);
-        for (int block = bsr_offsets[row]; block < row_end; ++block) {
-            block_indices[active_nnz++] = block;
-            bsr_rows[block] = row;
-        }
+    if (row_count < 0 || col_count < 0 || nnz < 0 || bsr_offsets == nullptr || transposed_bsr_offsets == nullptr) {
+        return;
     }
 
-    // sort block indices according to (transposed) lexico order
-    std::sort(block_indices, block_indices + active_nnz, [&bsr_rows, bsr_columns](int i, int j) -> bool {
-        return bsr_columns[i] < bsr_columns[j] || (bsr_columns[i] == bsr_columns[j] && bsr_rows[i] < bsr_rows[j]);
-    });
+    const int capacity = std::min(nnz, std::max(bsr_offsets[row_count], 0));
+    const bool padded = transposed_bsr_row_counts != nullptr;
+
+    if (capacity == 0 || row_count == 0 || col_count == 0 || bsr_columns == nullptr || transposed_bsr_columns == nullptr
+        || block_indices == nullptr) {
+        if (padded) {
+            for (int dest_row = 0; dest_row < col_count; ++dest_row) {
+                transposed_bsr_row_counts[dest_row] = 0;
+                const int dest_beg = transposed_bsr_offsets[dest_row];
+                const int dest_end = transposed_bsr_offsets[dest_row + 1];
+                if (block_indices != nullptr && dest_beg >= 0 && dest_end > dest_beg) {
+                    std::fill(block_indices + dest_beg, block_indices + dest_end, -1);
+                }
+            }
+        } else {
+            std::fill_n(transposed_bsr_offsets, size_t(col_count) + 1, 0);
+            if (transposed_bsr_columns != nullptr) {
+                std::fill_n(transposed_bsr_columns, size_t(nnz), -1);
+            }
+        }
+        return;
+    }
+
+    const size_t src_offsets_bytes = (size_t(row_count) + 1) * sizeof(int);
+    const size_t dst_offsets_bytes = (size_t(col_count) + 1) * sizeof(int);
+    const bool offsets_alias
+        = ranges_overlap(bsr_offsets, src_offsets_bytes, transposed_bsr_offsets, dst_offsets_bytes);
+    const bool row_counts_alias = padded && bsr_row_counts != nullptr
+        && ranges_overlap(bsr_row_counts, size_t(row_count) * sizeof(int), transposed_bsr_row_counts,
+                          size_t(col_count) * sizeof(int));
+    const bool cols_alias
+        = ranges_overlap(bsr_columns, size_t(capacity) * sizeof(int), transposed_bsr_columns, size_t(nnz) * sizeof(int))
+        || ranges_overlap(bsr_columns, size_t(capacity) * sizeof(int), block_indices, size_t(nnz) * sizeof(int));
+
+    std::vector<int> src_offsets_copy;
+    const int* src_offsets = bsr_offsets;
+    if (offsets_alias) {
+        src_offsets_copy.assign(bsr_offsets, bsr_offsets + size_t(row_count) + 1);
+        src_offsets = src_offsets_copy.data();
+    }
+
+    std::vector<int> src_row_counts_copy;
+    const int* src_row_counts = bsr_row_counts;
+    if (row_counts_alias) {
+        src_row_counts_copy.assign(bsr_row_counts, bsr_row_counts + size_t(row_count));
+        src_row_counts = src_row_counts_copy.data();
+    }
+
+    std::vector<int> src_columns_copy;
+    const int* src_columns = bsr_columns;
+    if (cols_alias) {
+        src_columns_copy.assign(bsr_columns, bsr_columns + size_t(capacity));
+        src_columns = src_columns_copy.data();
+    }
 
     if (padded) {
-        const std::vector<int> sorted_blocks(block_indices, block_indices + active_nnz);
-        int sorted_beg = 0;
-
-        for (int dest_row = 0; dest_row < col_count; ++dest_row) {
-            int sorted_end = sorted_beg;
-            while (sorted_end < active_nnz && bsr_columns[sorted_blocks[sorted_end]] == dest_row) {
-                ++sorted_end;
+        std::vector<int> counts(size_t(col_count), 0);
+        for (int row = 0; row < row_count; ++row) {
+            const int row_beg = std::max(src_offsets[row], 0);
+            const int row_end
+                = std::min({ bsr_active_row_end(src_offsets, src_row_counts, row), src_offsets[row + 1], capacity });
+            for (int block = row_beg; block < row_end; ++block) {
+                const int col = src_columns[block];
+                if (col >= 0 && col < col_count) {
+                    ++counts[col];
+                }
             }
+        }
 
-            const int block_count = sorted_end - sorted_beg;
+        std::vector<int> write_cursors(size_t(col_count), 0);
+        for (int dest_row = 0; dest_row < col_count; ++dest_row) {
+            const int block_count = counts[dest_row];
             const int dest_beg = transposed_bsr_offsets[dest_row];
-            const int dest_capacity_end = transposed_bsr_offsets[dest_row + 1];
-
-            if (dest_beg + block_count > dest_capacity_end) {
+            const int dest_end = transposed_bsr_offsets[dest_row + 1];
+            if (dest_beg < 0 || dest_end < dest_beg || block_count > dest_end - dest_beg) {
                 transposed_bsr_row_counts[dest_row] = 0;
                 if (status != nullptr) {
                     *status = std::max(*status, BSR_STATUS_ROW_CAPACITY_EXCEEDED);
                 }
-                for (int block = dest_beg; block < dest_capacity_end; ++block) {
-                    block_indices[block] = -1;
+                if (dest_beg >= 0 && dest_end > dest_beg) {
+                    std::fill(block_indices + dest_beg, block_indices + dest_end, -1);
                 }
-                sorted_beg = sorted_end;
-                continue;
-            }
-
-            transposed_bsr_row_counts[dest_row] = block_count;
-            for (int block = dest_beg; block < dest_capacity_end; ++block) {
-                const int local_block = block - dest_beg;
-                if (local_block < block_count) {
-                    const int src_block = sorted_blocks[sorted_beg + local_block];
-                    transposed_bsr_columns[block] = bsr_rows[src_block];
-                    block_indices[block] = src_block;
-                } else {
-                    block_indices[block] = -1;
+                write_cursors[dest_row] = -1;
+            } else {
+                transposed_bsr_row_counts[dest_row] = block_count;
+                write_cursors[dest_row] = dest_beg;
+                if (dest_beg + block_count < dest_end) {
+                    std::fill(block_indices + dest_beg + block_count, block_indices + dest_end, -1);
                 }
             }
-
-            sorted_beg = sorted_end;
         }
 
+        for (int row = 0; row < row_count; ++row) {
+            const int row_beg = std::max(src_offsets[row], 0);
+            const int row_end
+                = std::min({ bsr_active_row_end(src_offsets, src_row_counts, row), src_offsets[row + 1], capacity });
+            for (int block = row_beg; block < row_end; ++block) {
+                const int col = src_columns[block];
+                if (col >= 0 && col < col_count) {
+                    const int dst = write_cursors[col];
+                    if (dst >= 0) {
+                        transposed_bsr_columns[dst] = row;
+                        block_indices[dst] = block;
+                        write_cursors[col] = dst + 1;
+                    }
+                }
+            }
+        }
         return;
     }
 
-    // Count blocks per column and transpose blocks
-    std::fill_n(transposed_bsr_offsets, col_count + 1, 0);
-
-    for (int i = 0; i < active_nnz; ++i) {
-        int idx = block_indices[i];
-        int row = bsr_rows[idx];
-        int col = bsr_columns[idx];
-
-        ++transposed_bsr_offsets[col + 1];
-        transposed_bsr_columns[i] = row;
+    // Compact two-pass counting transpose: traverses rows and blocks in ascending
+    // order, so the output is already in (col, row, block) order.
+    // When rows are mostly empty (capacity < row_count), record active (row, beg, end)
+    // spans in Pass 1 so Pass 2 skips scanning empty offsets and avoids memmove.
+    const bool sparse_rows = capacity < row_count;
+    std::vector<int> active_rows;
+    if (sparse_rows) {
+        active_rows.reserve(std::min(capacity, 4096));
     }
 
-    // build postfix sum of column counts
-    std::partial_sum(transposed_bsr_offsets, transposed_bsr_offsets + col_count + 1, transposed_bsr_offsets);
+    std::fill_n(transposed_bsr_offsets, size_t(col_count) + 1, 0);
+    for (int row = 0; row < row_count; ++row) {
+        const int row_beg = std::max(src_offsets[row], 0);
+        const int row_end
+            = std::min({ bsr_active_row_end(src_offsets, src_row_counts, row), src_offsets[row + 1], capacity });
+        if (row_beg >= row_end) {
+            continue;
+        }
+        if (sparse_rows) {
+            active_rows.push_back(row);
+        }
+        for (int block = row_beg; block < row_end; ++block) {
+            const int col = src_columns[block];
+            if (col >= 0 && col < col_count) {
+                ++transposed_bsr_offsets[col];
+            }
+        }
+    }
 
-    std::fill(transposed_bsr_columns + active_nnz, transposed_bsr_columns + nnz, -1);
+    // Exclusive scan into transposed_bsr_offsets as per-column write cursors.
+    int running = 0;
+    for (int col = 0; col < col_count; ++col) {
+        const int count = transposed_bsr_offsets[col];
+        transposed_bsr_offsets[col] = running;
+        running += count;
+    }
+    const int active_nnz = running;
+
+    if (sparse_rows) {
+        for (int row : active_rows) {
+            const int row_beg = std::max(src_offsets[row], 0);
+            const int row_end
+                = std::min({ bsr_active_row_end(src_offsets, src_row_counts, row), src_offsets[row + 1], capacity });
+            for (int block = row_beg; block < row_end; ++block) {
+                const int col = src_columns[block];
+                if (col >= 0 && col < col_count) {
+                    const int dst = transposed_bsr_offsets[col]++;
+                    transposed_bsr_columns[dst] = row;
+                    block_indices[dst] = block;
+                }
+            }
+        }
+    } else {
+        for (int row = 0; row < row_count; ++row) {
+            const int row_beg = std::max(src_offsets[row], 0);
+            const int row_end
+                = std::min({ bsr_active_row_end(src_offsets, src_row_counts, row), src_offsets[row + 1], capacity });
+            for (int block = row_beg; block < row_end; ++block) {
+                const int col = src_columns[block];
+                if (col >= 0 && col < col_count) {
+                    const int dst = transposed_bsr_offsets[col]++;
+                    transposed_bsr_columns[dst] = row;
+                    block_indices[dst] = block;
+                }
+            }
+        }
+    }
+
+    // Pass 2 advanced each cursor to its column end; shift right to restore starts.
+    std::memmove(transposed_bsr_offsets + 1, transposed_bsr_offsets, size_t(col_count) * sizeof(int));
+    transposed_bsr_offsets[0] = 0;
+
+    if (active_nnz < nnz) {
+        std::fill(transposed_bsr_columns + active_nnz, transposed_bsr_columns + nnz, -1);
+    }
 }
 
 WP_API void wp_bsr_compress_inplace_host(
