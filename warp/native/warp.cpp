@@ -578,37 +578,25 @@ array_copy_fabric_to_fabric(wp::fabricarray_t<void>& dst, const wp::fabricarray_
     size_t total_copied = 0;
 
     while (total_copied < dst.size) {
-        if (dst_remaining <= src_remaining) {
-            // copy to destination bucket
-            size_t num_elems = dst_remaining;
-            size_t num_bytes = num_elems * elem_size;
-            memcpy(dst_ptr, src_ptr, num_bytes);
-
+        if (dst_remaining == 0) {
             // advance to next destination bucket
             ++dst_bucket;
             dst_ptr = static_cast<int8_t*>(dst_bucket->ptr);
             dst_remaining = dst_bucket->index_end - dst_bucket->index_start;
-
-            // advance source offset
-            src_ptr += num_bytes;
-            src_remaining -= num_elems;
-
-            total_copied += num_elems;
-        } else {
-            // copy to destination bucket
-            size_t num_elems = src_remaining;
-            size_t num_bytes = num_elems * elem_size;
-            memcpy(dst_ptr, src_ptr, num_bytes);
-
+        } else if (src_remaining == 0) {
             // advance to next source bucket
             ++src_bucket;
             src_ptr = static_cast<const int8_t*>(src_bucket->ptr);
             src_remaining = src_bucket->index_end - src_bucket->index_start;
+        } else {
+            size_t num_elems = dst_remaining < src_remaining ? dst_remaining : src_remaining;
+            size_t num_bytes = num_elems * elem_size;
+            memcpy(dst_ptr, src_ptr, num_bytes);
 
-            // advance destination offset
             dst_ptr += num_bytes;
             dst_remaining -= num_elems;
-
+            src_ptr += num_bytes;
+            src_remaining -= num_elems;
             total_copied += num_elems;
         }
     }
@@ -659,8 +647,8 @@ static void array_copy_fabric_indexed_to_fabric(
         size_t src_idx = src.indices[i];
         const void* src_ptr = fabricarray_element_ptr(src.fa, src_idx, elem_size);
 
-        if (dst_ptr >= dst_end) {
-            // advance to next destination bucket
+        while (dst_ptr >= dst_end) {
+            // advance to next destination bucket, skipping empty ones
             ++dst_bucket;
             dst_ptr = static_cast<int8_t*>(dst_bucket->ptr);
             dst_end = dst_ptr + elem_size * (dst_bucket->index_end - dst_bucket->index_start);
@@ -701,8 +689,8 @@ static void array_copy_fabric_to_fabric_indexed(
         size_t dst_idx = dst.indices[i];
         void* dst_ptr = fabricarray_element_ptr(dst.fa, dst_idx, elem_size);
 
-        if (src_ptr >= src_end) {
-            // advance to next source bucket
+        while (src_ptr >= src_end) {
+            // advance to next source bucket, skipping empty ones
             ++src_bucket;
             src_ptr = static_cast<int8_t*>(src_bucket->ptr);
             src_end = src_ptr + elem_size * (src_bucket->index_end - src_bucket->index_start);

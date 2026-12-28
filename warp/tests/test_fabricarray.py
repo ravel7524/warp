@@ -1507,6 +1507,24 @@ class TestFabricArray(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "wp.fabricarray"):
                 wp.copy(fa, dst)
 
+    def test_fabricarray_copy_indexed_with_empty_buckets(self):
+        """Copy between indexed and regular Fabric arrays on CPU when some buckets are empty."""
+        indices = wp.array([0, 1, 2, 3], dtype=wp.int32, device="cpu")
+        src = wp.array([10.0, 20.0, 30.0, 40.0], dtype=wp.float32, device="cpu")
+
+        def as_fabric(data, bucket_sizes):
+            return wp.fabricarray(data=_create_fabric_array_interface(data, "f", bucket_sizes=bucket_sizes), attrib="f")
+
+        for bucket_sizes in ([2, 0, 2], [0, 0, 4]):
+            with self.subTest(bucket_sizes=bucket_sizes):
+                dest = wp.zeros_like(src)
+                wp.copy(as_fabric(dest, bucket_sizes), as_fabric(src, [4])[indices])
+                np.testing.assert_array_equal(dest.numpy(), src.numpy())
+
+                dest = wp.zeros_like(src)
+                wp.copy(as_fabric(dest, [4])[indices], as_fabric(src, bucket_sizes))
+                np.testing.assert_array_equal(dest.numpy(), src.numpy())
+
 
 # fabric arrays
 add_function_test(TestFabricArray, "test_fabricarray_kernel", test_fabricarray_kernel, devices=devices)
