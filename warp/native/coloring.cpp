@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstddef>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <queue>
@@ -42,21 +44,48 @@ struct Graph {
     Graph(int num_nodes_in, const wp::array_t<int>& edges)
         : num_nodes(num_nodes_in)
     {
-        if (edges.ndim != 2 || edges.shape[1] != 2) {
+        if (num_nodes < 0 || num_nodes == INT_MAX) {
+            wp::set_error_string("The num_nodes value must be in the range [0, %d), got %d!", INT_MAX, num_nodes);
+            valid = false;
+            return;
+        }
+
+        if (edges.ndim != 2 || edges.shape[1] != 2 || edges.shape[0] < 0) {
             wp::set_error_string("The edges array must have shape (edge_count, 2)!");
             valid = false;
             return;
         }
 
-        node_offsets.resize(num_nodes + 1, 0);
-        node_colors.resize(num_nodes, -1);
+        if (edges.shape[0] > INT_MAX / 2) {
+            wp::set_error_string("The edges array has too many edges (%d)!", edges.shape[0]);
+            valid = false;
+            return;
+        }
 
-        std::vector<int> node_degrees(num_nodes, 0);
+        if (edges.shape[0] > 0 && edges.data == nullptr) {
+            wp::set_error_string("The edges array data pointer must not be null!");
+            valid = false;
+            return;
+        }
+
+        node_offsets.resize(static_cast<size_t>(num_nodes) + 1, 0);
+        node_colors.resize(static_cast<size_t>(num_nodes), -1);
+
+        std::vector<int> node_degrees(static_cast<size_t>(num_nodes), 0);
+        const size_t edge_count = static_cast<size_t>(edges.shape[0]);
+        auto read_edge = [&edges](size_t edge_idx, int col) {
+            const char* base = reinterpret_cast<const char*>(edges.data);
+            const std::ptrdiff_t byte_offset = static_cast<std::ptrdiff_t>(edge_idx) * edges.strides[0]
+                + static_cast<std::ptrdiff_t>(col) * edges.strides[1];
+            int endpoint;
+            std::memcpy(&endpoint, base + byte_offset, sizeof(int));
+            return endpoint;
+        };
 
         // count degrees
-        for (size_t edge_idx = 0; edge_idx < edges.shape[0]; edge_idx++) {
-            int e0 = *address(edges, edge_idx, 0);
-            int e1 = *address(edges, edge_idx, 1);
+        for (size_t edge_idx = 0; edge_idx < edge_count; edge_idx++) {
+            int e0 = read_edge(edge_idx, 0);
+            int e1 = read_edge(edge_idx, 1);
 
             if (e0 < 0 || e0 >= num_nodes || e1 < 0 || e1 >= num_nodes) {
                 wp::set_error_string(
@@ -72,17 +101,17 @@ struct Graph {
         }
 
         int offset = 0;
-        for (size_t node = 0; node < num_nodes; node++) {
+        for (int node = 0; node < num_nodes; node++) {
             offset += node_degrees[node];
             node_offsets[node + 1] = offset;
         }
 
         // fill adjacency list
-        std::vector<int> node_adjacency_fill_count(num_nodes, 0);
-        graph_flatten.resize(offset, -1);
-        for (size_t edge_idx = 0; edge_idx < edges.shape[0]; edge_idx++) {
-            int e0 = *address(edges, edge_idx, 0);
-            int e1 = *address(edges, edge_idx, 1);
+        std::vector<int> node_adjacency_fill_count(static_cast<size_t>(num_nodes), 0);
+        graph_flatten.resize(static_cast<size_t>(offset), -1);
+        for (size_t edge_idx = 0; edge_idx < edge_count; edge_idx++) {
+            int e0 = read_edge(edge_idx, 0);
+            int e1 = read_edge(edge_idx, 1);
 
             int fill_count_e0 = node_adjacency_fill_count[e0];
             graph_flatten[node_offsets[e0] + fill_count_e0] = e1;
@@ -158,6 +187,10 @@ float find_largest_smallest_groups(
             smallest_group = color;
             min_size = color_groups[color].size();
         }
+    }
+
+    if (max_size == 0) {
+        return 1.f;
     }
 
     return float(color_groups[biggest_group].size()) / float(color_groups[smallest_group].size());
@@ -531,24 +564,121 @@ int graph_coloring_naive_greedy(Graph& graph)
     std::iota(std::begin(ordering), std::end(ordering), 0);
     return graph_coloring_ordered_greedy(ordering, graph);
 }
+static bool validate_node_colors(int num_nodes, const wp::array_t<int>& node_colors)
+{
+    if (node_colors.ndim != 1 || node_colors.shape[0] != num_nodes) {
+        wp::set_error_string("The node_colors array must have the preallocated shape of (num_nodes,)!");
+        return false;
+    }
+    if (num_nodes > 0 && node_colors.data == nullptr) {
+        wp::set_error_string("The node_colors array data pointer must not be null!");
+        return false;
+    }
+    return true;
+}
+
+static void copy_colors_to_array(const std::vector<int>& src, wp::array_t<int>& dst)
+{
+    if (src.empty()) {
+        return;
+    }
+    if (dst.strides[0] == static_cast<int>(sizeof(int))) {
+        std::memcpy(dst.data, src.data(), src.size() * sizeof(int));
+        return;
+    }
+    char* base = reinterpret_cast<char*>(dst.data);
+    const std::ptrdiff_t stride = static_cast<std::ptrdiff_t>(dst.strides[0]);
+    for (size_t i = 0; i < src.size(); ++i) {
+        std::memcpy(base + static_cast<std::ptrdiff_t>(i) * stride, &src[i], sizeof(int));
+    }
+}
+
+static void copy_colors_from_array(const wp::array_t<int>& src, std::vector<int>& dst)
+{
+    if (dst.empty()) {
+        return;
+    }
+    if (src.strides[0] == static_cast<int>(sizeof(int))) {
+        std::memcpy(dst.data(), src.data, dst.size() * sizeof(int));
+        return;
+    }
+    const char* base = reinterpret_cast<const char*>(src.data);
+    const std::ptrdiff_t stride = static_cast<std::ptrdiff_t>(src.strides[0]);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        std::memcpy(&dst[i], base + static_cast<std::ptrdiff_t>(i) * stride, sizeof(int));
+    }
+}
+
+static float balance_coloring_impl(
+    int num_nodes,
+    wp::array_t<int> edges,
+    int num_colors,
+    float target_max_min_ratio,
+    int max_iterations,
+    wp::array_t<int> node_colors,
+    int* iteration_limit_reached
+)
+{
+    if (iteration_limit_reached) {
+        *iteration_limit_reached = 0;
+    }
+
+    if (num_nodes < 0) {
+        wp::set_error_string("The num_nodes value must be non-negative, got %d!", num_nodes);
+        return -1.f;
+    }
+
+    if (max_iterations < 0) {
+        wp::set_error_string("The max_iterations value must be non-negative, got %d!", max_iterations);
+        return -1.f;
+    }
+
+    if (!validate_node_colors(num_nodes, node_colors)) {
+        return -1.f;
+    }
+
+    Graph graph(num_nodes, edges);
+    if (!graph.valid) {
+        // Ratios are non-negative, so use -1.f to signal failure.
+        return -1.f;
+    }
+
+    // copy the color info to graph
+    copy_colors_from_array(node_colors, graph.node_colors);
+    if (num_colors > 1) {
+        std::vector<std::vector<int>> color_groups;
+        if (!convert_to_color_groups(num_colors, graph.node_colors, color_groups)) {
+            return -1.f;
+        }
+
+        float max_min_ratio
+            = balance_color_groups(target_max_min_ratio, max_iterations, graph, color_groups, iteration_limit_reached);
+        copy_colors_to_array(graph.node_colors, node_colors);
+
+        return max_min_ratio;
+    } else {
+        return 1.f;
+    }
+}
 }
 using namespace wp;
 
 extern "C" {
 int wp_graph_coloring(int num_nodes, wp::array_t<int> edges, int algorithm, wp::array_t<int> node_colors)
 {
-    if (node_colors.ndim != 1 || node_colors.shape[0] != num_nodes) {
-        wp::set_error_string("The node_colors array must have the preallocated shape of (num_nodes,)!");
+    if (num_nodes <= 0) {
+        wp::set_error_string(
+            num_nodes == 0 ? "Empty graph!" : "The num_nodes value must be positive, got %d!", num_nodes
+        );
+        return -1;
+    }
+
+    if (!validate_node_colors(num_nodes, node_colors)) {
         return -1;
     }
 
     if (edges.ndim != 2) {
         wp::set_error_string("The edges array must have 2 dimensions!");
-        return -1;
-    }
-
-    if (num_nodes == 0) {
-        wp::set_error_string("Empty graph!");
         return -1;
     }
 
@@ -585,57 +715,9 @@ int wp_graph_coloring(int num_nodes, wp::array_t<int> edges, int algorithm, wp::
     }
 
     // copy the color info back
-    memcpy(node_colors.data, graph.node_colors.data(), num_nodes * sizeof(int));
+    copy_colors_to_array(graph.node_colors, node_colors);
 
     return num_colors;
-}
-
-float balance_coloring(
-    int num_nodes,
-    wp::array_t<int> edges,
-    int num_colors,
-    float target_max_min_ratio,
-    int max_iterations,
-    wp::array_t<int> node_colors,
-    int* iteration_limit_reached
-)
-{
-    if (iteration_limit_reached) {
-        *iteration_limit_reached = 0;
-    }
-
-    if (num_nodes < 0) {
-        wp::set_error_string("The num_nodes value must be non-negative, got %d!", num_nodes);
-        return -1.f;
-    }
-
-    if (max_iterations < 0) {
-        wp::set_error_string("The max_iterations value must be non-negative, got %d!", max_iterations);
-        return -1.f;
-    }
-
-    Graph graph(num_nodes, edges);
-    if (!graph.valid) {
-        // Ratios are non-negative, so use -1.f to signal failure.
-        return -1.f;
-    }
-
-    // copy the color info to graph
-    memcpy(graph.node_colors.data(), node_colors.data, num_nodes * sizeof(int));
-    if (num_colors > 1) {
-        std::vector<std::vector<int>> color_groups;
-        if (!convert_to_color_groups(num_colors, graph.node_colors, color_groups)) {
-            return -1.f;
-        }
-
-        float max_min_ratio
-            = balance_color_groups(target_max_min_ratio, max_iterations, graph, color_groups, iteration_limit_reached);
-        memcpy(node_colors.data, graph.node_colors.data(), num_nodes * sizeof(int));
-
-        return max_min_ratio;
-    } else {
-        return 1.f;
-    }
 }
 
 float wp_balance_coloring(
@@ -648,7 +730,7 @@ float wp_balance_coloring(
     int* iteration_limit_reached
 )
 {
-    return balance_coloring(
+    return balance_coloring_impl(
         num_nodes, edges, num_colors, target_max_min_ratio, max_iterations, node_colors, iteration_limit_reached
     );
 }

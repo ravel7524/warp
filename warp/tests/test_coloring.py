@@ -832,6 +832,51 @@ class TestColoring(unittest.TestCase):
         for i, group in enumerate(color_groups_2):
             self.assertGreater(len(group), 0, f"Color group {i} in graph 2 should not be empty")
 
+    def test_coloring_strided_views_and_empty_graph(self):
+        """Honor strides of ``node_colors`` views and return a finite ratio for empty graphs."""
+        edges = wp.array([[0, 1], [1, 2], [2, 3]], dtype=wp.int32, device="cpu")
+        buf = wp.full((4, 2), -99, dtype=wp.int32, device="cpu")
+        colors = buf[:, 0]
+
+        num_colors = wp.utils.graph_coloring_assign(edges, colors, wp.utils.GraphColoringAlgorithm.MCS)
+        buf_np = buf.numpy()
+        np.testing.assert_array_equal(buf_np[:, 1], np.full(4, -99, dtype=np.int32))
+        self.assertEqual(validate_graph_coloring(edges.numpy(), buf_np[:, 0]), 0)
+        self.assertGreater(num_colors, 0)
+
+        ratio = wp.utils.graph_coloring_balance(edges, colors, num_colors, 1.1)
+        self.assertGreaterEqual(ratio, 1.0)
+        buf_np = buf.numpy()
+        np.testing.assert_array_equal(buf_np[:, 1], np.full(4, -99, dtype=np.int32))
+        self.assertEqual(validate_graph_coloring(edges.numpy(), buf_np[:, 0]), 0)
+
+        # Negative-stride 1D view built directly with wp.array(ptr=..., strides=(-4,)).
+        rev_buf = wp.full(4, -1, dtype=wp.int32, device="cpu")
+        rev_view = wp.array(
+            ptr=rev_buf.ptr + 3 * 4,
+            shape=(4,),
+            strides=(-4,),
+            dtype=wp.int32,
+            device="cpu",
+            copy=False,
+        )
+        wp.utils.graph_coloring_assign(edges, rev_view, wp.utils.GraphColoringAlgorithm.GREEDY)
+        self.assertEqual(validate_graph_coloring(edges.numpy(), rev_buf.numpy()[::-1]), 0)
+
+        # Empty graph with multiple requested colors returns 1.0 rather than NaN.
+        empty_edges = wp.empty((0, 2), dtype=wp.int32, device="cpu")
+        empty_colors = wp.empty(0, dtype=wp.int32, device="cpu")
+        empty_ratio = wp.utils.graph_coloring_balance(empty_edges, empty_colors, 2, 1.1)
+        self.assertEqual(empty_ratio, 1.0)
+
+        # Non-empty graph with an unused color group preserves +Inf ratio so balancing can fill it.
+        unbalanced = wp.array([0, 0, 0, 0], dtype=wp.int32, device="cpu")
+        unbalanced_ratio = wp.utils.graph_coloring_balance(
+            wp.empty((0, 2), dtype=wp.int32, device="cpu"), unbalanced, 2, 1.1
+        )
+        self.assertGreaterEqual(unbalanced_ratio, 1.0)
+        self.assertFalse(np.isnan(unbalanced_ratio))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
